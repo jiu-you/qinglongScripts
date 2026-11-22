@@ -163,7 +163,7 @@ class TianYiYunPan:
         return cookies
 
     def apply_cookie(self, cookie_data):
-        """将 Cookie 应用到 session，确保跨域名生效"""
+        """将 Cookie 应用到全新 session，避免旧 Cookie 跨域名残留污染"""
         if isinstance(cookie_data, str):
             cookie_dict = self.parse_cookie_str(cookie_data)
         elif isinstance(cookie_data, dict):
@@ -174,11 +174,9 @@ class TianYiYunPan:
         if not cookie_dict:
             return False
 
+        self.session = requests.Session()
         for k, v in cookie_dict.items():
-            self.session.cookies.set(k, v, domain=".189.cn")
-            self.session.cookies.set(k, v, domain=".cloud.189.cn")
-            self.session.cookies.set(k, v, domain="m.cloud.189.cn")
-            self.session.cookies.set(k, v, domain="api.cloud.189.cn")
+            self.session.cookies.set(k, v, domain=".cloud.189.cn", path="/")
         return True
 
     def load_cookie_cache(self):
@@ -196,7 +194,7 @@ class TianYiYunPan:
         return None
 
     def save_cookie_cache(self):
-        """将当前 Session 的 Cookie 保存到持久化缓存"""
+        """仅提取 cloud.189.cn 域下的有效 Cookie 保存到持久化缓存"""
         try:
             data = {}
             if os.path.exists(COOKIE_CACHE_FILE):
@@ -206,8 +204,14 @@ class TianYiYunPan:
                 except Exception:
                     data = {}
 
-            cookies_dict = self.session.cookies.get_dict()
-            if not cookies_dict:
+            cookies_dict = {}
+            for c in self.session.cookies:
+                if c.domain and "cloud.189.cn" in c.domain and c.value:
+                    cookies_dict[c.name] = c.value
+            if "COOKIE_LOGIN_USER" not in cookies_dict:
+                cookies_dict = self.session.cookies.get_dict()
+            if not cookies_dict or not cookies_dict.get("COOKIE_LOGIN_USER"):
+                print(f"⚠️ 账号{self.index}: 未检测到有效的 COOKIE_LOGIN_USER，跳过写入缓存")
                 return
 
             cookie_header = "; ".join([f"{k}={v}" for k, v in cookies_dict.items()])
@@ -231,6 +235,8 @@ class TianYiYunPan:
             import urllib.parse
 
             print(f"👤 账号{self.index}: 开始登录 {self.username}")
+            # 重置全新 Session，防止先前验证失败的过期 Cookie 污染登录与回调
+            self.session = requests.Session()
 
             headers = {
                 "User-Agent": "Mozilla/5.0 (Linux; Android 12; Mobile) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36",
@@ -421,7 +427,7 @@ class TianYiYunPan:
             return False, error_msg
 
     def main(self, custom_cookie=None):
-        """主执行函数：Cookie优先，失效后账密登录并自动回写缓存"""
+        """主执行函数：本地缓存 -> 环境变量 Cookie -> 账密登录三级回退，仅在签到成功后写回缓存"""
         try:
             print(f"\n==== 账号{self.index} 开始执行 ====")
             print(f"🕐 开始时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -429,41 +435,49 @@ class TianYiYunPan:
             sign_success = False
             sign_result = ""
             
-            # 1. 尝试使用 Cookie（优先环境变量 TY_COOKIE，其次本地缓存文件）
-            candidate_cookie = custom_cookie or self.load_cookie_cache()
-            if candidate_cookie and self.apply_cookie(candidate_cookie):
-                cookie_src = "环境变量 TY_COOKIE" if custom_cookie else "本地持久化缓存"
-                print(f"🍪 账号{self.index}: 检测到 [{cookie_src}]，验证有效性中...")
-                sign_success, sign_result = self.sign_in()
-                if sign_success:
-                    print(f"✨ 账号{self.index}: Cookie 有效，免密直接签到成功！")
-                    # 确保持久化缓存已保存/刷新
-                    self.save_cookie_cache()
-                else:
-                    print(f"⚠️ 账号{self.index}: Cookie 无效或已过期 ({sign_result})，准备回退账密登录")
+            # 1. 依次尝试本地持久化缓存与环境变量 TY_COOKIE（去重）
+            cookie_candidates = []
+            cached_cookie = self.load_cookie_cache()
+            if cached_cookie:
+                cookie_candidates.append(("本地持久化缓存", cached_cookie))
+            if custom_cookie:
+                env_dict = self.parse_cookie_str(custom_cookie)
+                cached_dict = cached_cookie if isinstance(cached_cookie, dict) else self.parse_cookie_str(cached_cookie)
+                if not cached_dict or env_dict.get("COOKIE_LOGIN_USER") != cached_dict.get("COOKIE_LOGIN_USER"):
+                    cookie_candidates.append(("环境变量 TY_COOKIE", custom_cookie))
+
+            for cookie_src, candidate_cookie in cookie_candidates:
+                if self.apply_cookie(candidate_cookie):
+                    print(f"🍪 账号{self.index}: 检测到 [{cookie_src}]，验证有效性中...")
+                    sign_success, sign_result = self.sign_in()
+                    if sign_success:
+                        print(f"✨ 账号{self.index}: [{cookie_src}] 有效，免密直接签到成功！")
+                        self.save_cookie_cache()
+                        break
+                    else:
+                        print(f"⚠️ 账号{self.index}: [{cookie_src}] 无效或已过期 ({sign_result})")
             
-            # 2. 如果 Cookie 无效或不存在，回退到账号密码登录
+            # 2. 如果所有 Cookie 均无效或不存在，回退到账号密码登录
             if not sign_success:
                 if not self.password:
                     error_msg = f"❌ 账号{self.index}: Cookie 失效且未配置密码，无法登录"
                     print(error_msg)
                     return error_msg, False
 
-                print(f"🔑 账号{self.index}: 正在使用账号密码登录...")
+                print(f"🔑 账号{self.index}: 所有可用 Cookie 均已失效，准备回退账号密码登录...")
                 if not self.login():
                     error_msg = f"❌ 账号{self.index}: {self.username}\n登录失败，无法完成签到\n💡 提示：若触发了图形验证码，建议在网页版手动登录一次通过验证码，或在青龙添加 TY_COOKIE 环境变量"
                     print(error_msg)
                     return error_msg, False
                 
-                # 登录成功，立即持久化保存 Cookie
-                self.save_cookie_cache()
-                
-                # 执行签到
+                # 执行签到，仅在确认签到成功后再持久化保存 Cookie
                 sign_success, sign_result = self.sign_in()
                 if not sign_success:
                     error_msg = f"❌ 账号{self.index}: 登录成功但签到失败 - {sign_result}"
                     print(error_msg)
                     return error_msg, False
+                
+                self.save_cookie_cache()
             
             # 3. 格式化结果
             result_msg = f"""☁️ 天翼云盘签到结果
