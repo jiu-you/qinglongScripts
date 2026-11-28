@@ -566,9 +566,17 @@ async def main():
             icon = "✅" if "成功" in t["status"] else ("⏳" if "待确认" in t["status"] else "❌")
             if icon == "❌":
                 has_any_fail = True
-            # 取回执的第一行精简显示
-            first_line = t["detail"].splitlines()[0] if t["detail"] else t["status"]
-            summary_lines.append(f"  {icon} [{t['task_name']}]: {first_line}")
+            # 保留完整有效回执；过滤纯装饰分隔线，并合并为一行便于通知展示
+            detail_lines = []
+            for line in (t["detail"] or "").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if all(ch in "═=-─━_" for ch in line):
+                    continue
+                detail_lines.append(line)
+            display_msg = " ｜ ".join(detail_lines) if detail_lines else t["status"]
+            summary_lines.append(f"  {icon} [{t['task_name']}]: {display_msg}")
         summary_lines.append("-" * 38)
 
     summary_text = "\n".join(summary_lines)
