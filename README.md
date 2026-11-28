@@ -14,6 +14,7 @@
 | **百度贴吧签到** | `tieba_checkin.py` | `1 0 * * *` | Python3 | 批量签到账号下关注的全部贴吧，支持多账号与随机延时 |
 | **恩山论坛签到** | `enshan_checkin.py` | `39 12 * * *` | Python3 | 恩山论坛自动访问签到领恩山币，支持 Cookie 多账号 |
 | **PT站批量签到** | `pt_checkin.py` | `0 8 * * *` | Python3 | PT 站点自动签到（内置 PTZone，支持灵活配置与扩展） |
+| **中国电信金豆签到** | `ct_jindou_checkin.py` | `5 8,12,20 * * *` | Python3 | 签到、赚金豆、三个转盘及云宝任务；首次使用需完成设备授权 |
 | **Telegram多账号多任务签到** | `tg_multi_checkin.py` | `0 8 * * *` | Python3 | 纯轻量化 MTProto 批处理签到，支持多账号、多Bot、按钮点击、SOCKS5代理 |
 
 ---
@@ -189,6 +190,26 @@ pnpm add -g got@11 tough-cookie iconv-lite crypto-js >/dev/null 2>&1 || true
 
 ---
 
+### 6. 中国电信金豆签到 (`ct_jindou_checkin.py`)
+
+每天按北京时间 `08:05`、`12:05`、`20:05` 执行签到、赚金豆、三个转盘和云宝任务。辅助授权与纯 Python 加密模块放在 `tools/ct-jindou-sign/`，该目录已由订阅黑名单排除，不会生成多余定时任务。
+
+| 变量名 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `CT_PHONE` | **必填** | 无 | 手机号；多账号用 `&` 分隔，也支持 `手机号#密码&手机号#密码` |
+| `CT_PASSWORD` | **必填** | 无 | 6 位服务密码；多账号用 `&` 分隔，一个密码可套用全部账号 |
+| `CT_TASKS` | 可选 | `sign,earn,wheel,yunbao` | 执行签到、赚金豆、三个转盘、云宝任务 |
+| `CT_WHEEL_TIMES` | 可选 | `3` | 每个转盘最多抽取次数 |
+| `CT_WHEEL_REQUIRE_PHONE` | 可选 | `true` | 有话费奖品或金豆中奖率达到阈值时才抽 |
+| `CT_WHEEL_MIN_BEAN_RATE` | 可选 | `0.4` | 无话费奖品时允许抽奖的最低金豆中奖率 |
+| `CT_YUNBAO_FEED` | 可选 | `-1` | `-1` 喂到上限，`0` 不喂，正数限制次数 |
+| `CT_PROXY` | 可选 | 无 | HTTP 代理地址 |
+| `CT_CACHE_FILE` | 可选 | `/ql/data/config/ct_jindou_cache.json` | 登录缓存文件路径 |
+
+> **首次使用必须完成一次设备授权：**在有浏览器的电脑上克隆本仓库并运行 `python3 tools/ct-jindou-sign/get_deviceid.py`，打开提示的页面，依次完成滑块、短信验证码授权。DeviceId 按手机号确定，授权成功后青龙端即可使用手机号和服务密码登录。请勿把手机号、密码、验证码或缓存文件提交到仓库。
+
+---
+
 ## 📢 统一通知渠道配置
 
 所有脚本均自动集成青龙面板全局通知系统（直接调用青龙面板内置的 `notify.py` / `sendNotify.js`），支持以下主流推送渠道，直接在青龙面板「环境变量」中配置对应渠道的 Key 即可：
@@ -219,10 +240,12 @@ pnpm add -g got@11 tough-cookie iconv-lite crypto-js >/dev/null 2>&1 || true
 ├── tieba_checkin.py        # 百度贴吧一键签到
 ├── enshan_checkin.py       # 恩山无线论坛打卡
 ├── pt_checkin.py           # PT 站自动签到
+├── ct_jindou_checkin.py    # 中国电信签到、金豆、转盘及云宝任务
 ├── tg_multi_checkin.py     # Telegram 多账号多任务通用签到
 │
 └── tools/
-    └── login_tg.py         # Telegram Session 交互式登录与生成工具
+    ├── login_tg.py         # Telegram Session 交互式登录与生成工具
+    └── ct-jindou-sign/     # 电信设备授权及纯 Python 加密回退模块
 ```
 
 ---
