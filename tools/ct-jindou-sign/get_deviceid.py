@@ -489,10 +489,20 @@ def cache_put(phone, dev):
     except Exception:
         cache = {}
     cache.setdefault(phone, {})['deviceId'] = dev
+    tmp = '%s.tmp.%s' % (CACHE_FILE, os.getpid())
     try:
-        json.dump(cache, open(CACHE_FILE, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(cache, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, CACHE_FILE)
+        os.chmod(CACHE_FILE, 0o600)
         return True
     except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
         return False
 
 class H(BaseHTTPRequestHandler):

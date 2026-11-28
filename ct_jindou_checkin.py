@@ -310,10 +310,23 @@ def load_cache():
         return {}
 
 def save_cache(c):
+    """原子写入登录缓存，并限制为仅当前用户可读写。"""
+    tmp = '%s.tmp.%s' % (CACHE_FILE, os.getpid())
     try:
-        json.dump(c, open(CACHE_FILE, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+        parent = os.path.dirname(CACHE_FILE)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(c, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, CACHE_FILE)
+        os.chmod(CACHE_FILE, 0o600)
     except Exception:
-        pass
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
 
 def get_ticket_by_token(token, user_id, phone, s):
     xml = ('<Request><HeaderInfos><Code>getSingle</Code><Timestamp>%s</Timestamp>'
