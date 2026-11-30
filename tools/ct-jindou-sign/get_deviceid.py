@@ -382,6 +382,13 @@ async function loadChallenge(){
   $('btn2').disabled=true;
   dragStart=null; dragTrack=[]; dragEnd=null;
   $('c2').hidden=false;
+  // 为下一个号复位：清空验证码、恢复提交按钮、收起上一次的成功卡片
+  $('sms').value='';
+  $('btn3').disabled=false;
+  $('c3').hidden=true;
+  $('c4').hidden=true;
+  $('did').textContent='';
+  dev=null;
   movePiece();
 }
 
@@ -437,7 +444,9 @@ $('btn3').onclick=async()=>{
     dev=j.deviceId;
     $('did').textContent=dev;
     $('c2').hidden=true; $('c3').hidden=true; $('c4').hidden=false;
-    say('设备已登记，DeviceId 可直接复制。青龙无需填它。','ok');
+    $('sms').value='';
+    $('btn3').disabled=false;  // 允许继续授权下一个号
+    say('设备已登记，DeviceId 可直接复制；直接输入下一个手机号即可继续。','ok');
   }catch(e){
     say('失败：'+e.message,'bad');
     $('btn3').disabled=false;
@@ -481,11 +490,12 @@ $('pwd').addEventListener('keydown',e=>{ if(e.key==='Enter') $('btn4').click(); 
 AUTH = None
 
 def cache_put(phone, dev):
-    """顺手写进同目录 .ct_cache.json（若已存在），方便 main.py 直接复用"""
+    """安全更新已存在的缓存文件，方便主脚本复用。"""
     if not os.path.exists(CACHE_FILE):
         return False
     try:
-        cache = json.load(open(CACHE_FILE, encoding='utf-8'))
+        with open(CACHE_FILE, encoding='utf-8') as f:
+            cache = json.load(f)
     except Exception:
         cache = {}
     cache.setdefault(phone, {})['deviceId'] = dev

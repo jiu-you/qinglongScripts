@@ -10,7 +10,7 @@
 --------
 CT_PHONE      手机号（必填）
 CT_PASSWORD   服务密码（必填）
-CT_TASKS      任务，逗号分隔，默认 sign,earn,wheel,yunbao
+CT_TASKS      任务，逗号分隔，默认 sign,warm_welfare,earn,wheel,yunbao
 CT_WHEEL_TIMES     转盘最多抽几次，默认 3
 CT_WHEEL_REQUIRE_PHONE  抽奖门槛：true=有话费或金豆中奖率高才抽，false=一律抽，默认 true
 CT_WHEEL_MIN_BEAN_RATE  无话费时，金豆中奖率达到多少才抽，默认 0.4（40%）
@@ -47,7 +47,7 @@ try:
     from Crypto.Cipher import AES, DES3, PKCS1_v1_5
     from Crypto.PublicKey import RSA
     from Crypto.Util.Padding import pad, unpad
-except (ImportError, OSError):  # 装不上 pycryptodome 时使用 tools 中的纯 Python 实现
+except (ImportError, OSError):  # 不可用时使用 tools 中的纯 Python 实现
     import os as _os
     import sys as _sys
     _fallback_dir = _os.path.join(
@@ -63,6 +63,7 @@ LOGIN_HOST = 'https://appgologin.189.cn:9031'
 SIGN_HOST = 'https://wappark.189.cn'
 MALL_HOST = 'https://waphub.189.cn'
 SIGN_PAGE = '/resources/dist/signNew.html'
+WARM_WELFARE_PAGE = '/resources/shortMessage/rearendMoneyWap.html?cmpid=dianxin_d223'
 MALL_PAGE = '/JinDouMall/JinDouMall_luckDraw.html'
 
 # 登录密码加密公钥（1024 位）
@@ -127,7 +128,7 @@ CFG = {
     # 支持多账号：用 & 分隔，例如 138xxx&139xxx
     'phone': _env('CT_PHONE'),
     'password': _env('CT_PASSWORD'),
-    'tasks': [t.strip() for t in _env('CT_TASKS', 'sign,earn,wheel,yunbao').split(',') if t.strip()],
+    'tasks': [t.strip() for t in _env('CT_TASKS', 'sign,warm_welfare,earn,wheel,yunbao').split(',') if t.strip()],
     'wheel_times': _int('CT_WHEEL_TIMES', 3),
     'wheel_require_phone': _bool('CT_WHEEL_REQUIRE_PHONE', True),
     'wheel_min_bean_rate': _float('CT_WHEEL_MIN_BEAN_RATE', 0.4),
@@ -144,7 +145,7 @@ def accounts():
     raw_phone = CFG['phone']
     raw_pwd = CFG['password']
 
-    segs = [x.strip() for x in raw_phone.split('&') if x.strip()]
+    segs = [x.strip() for x in re.split(r'[&\r\n]+', raw_phone) if x.strip()]
 
     # 写法 2：号#密码
     if any('#' in s for s in segs):
@@ -158,7 +159,7 @@ def accounts():
         return [(p, w) for p, w in out if p]
 
     # 写法 1：两个变量分别用 & 分隔
-    pwds = [x.strip() for x in raw_pwd.split('&') if x.strip()]
+    pwds = [x.strip() for x in re.split(r'[&\r\n]+', raw_pwd) if x.strip()]
     out = []
     for i, p in enumerate(segs):
         if i < len(pwds):
@@ -191,6 +192,15 @@ def notify_summary(title):
         log('通知推送完成')
     except Exception as e:
         log('通知推送失败: %s' % str(e)[:120])
+
+class RetryError(RuntimeError):
+    """网络层连续失败（429/5xx/超时），不能当成 token 失效"""
+
+def _as_int(v, d=0):
+    try:
+        return int(v)
+    except Exception:
+        return d
 
 # ============================================================
 # 加密
@@ -275,17 +285,23 @@ class Session:
         h = dict(kw.get('headers') or {})
         h.setdefault('User-Agent', ua_for(url))
         kw['headers'] = h
+        last = None
         for i in range(3):
             try:
                 r = self.s.request(method, url, **kw)
                 if r.status_code in (429, 500, 502, 503, 504):
+                    last = r
                     time.sleep(2 * (i + 1))
                     continue
                 return r
-            except requests.RequestException:
+            except requests.RequestException as e:
+                last = e
                 if i == 2:
-                    raise
+                    raise RetryError('网络请求失败: %s' % e) from e
                 time.sleep(2 * (i + 1))
+        if isinstance(last, requests.Response):
+            raise RetryError('HTTP %s 连续重试失败: %s' % (last.status_code, url))
+        raise RetryError('连续重试失败: %s' % url)
 
     def get(self, url, **kw):
         return self.req('GET', url, **kw)
@@ -305,7 +321,8 @@ class Session:
 # ============================================================
 def load_cache():
     try:
-        return json.load(open(CACHE_FILE, encoding='utf-8'))
+        with open(CACHE_FILE, encoding='utf-8') as f:
+            return json.load(f)
     except Exception:
         return {}
 
@@ -339,6 +356,8 @@ def get_ticket_by_token(token, user_id, phone, s):
            ) % (datetime.now().strftime('%Y%m%d%H%M%S'), token, phone, des3_enc(user_id))
     r = s.post(LOGIN_HOST + '/map/clientXML', data=xml.encode(),
                headers={'Content-Type': 'application/xml; charset=UTF-8', 'user-agent': UA_NATIVE})
+    if r is None:
+        raise RetryError('换票失败：网络无响应')
     t = r.text or ''
     if '<Ticket>' not in t:
         raise RuntimeError('换票失败: ' + t[:150])
@@ -355,6 +374,8 @@ def login(s, phone=None, pwd=None):
         try:
             uid = get_ticket_by_token(hit['token'], hit['userId'], phone, s)
             return {'token': hit['token'], 'userId': hit['userId'], 'uid': uid, 'cached': True}
+        except RetryError:
+            raise
         except Exception:
             pass
 
@@ -454,10 +475,12 @@ class Sign:
 
     def coin(self):
         j = self.para('/jt-sign/api/home/userCoinInfo', {'phone': self._p()}) or {}
+        if j.get('totalCoin') is None:
+            return None
         try:
-            return int(j.get('totalCoin') or 0)
+            return int(j['totalCoin'])
         except Exception:
-            return 0
+            return None
 
     def do_sign(self):
         return self.api('/jt-sign/webSign/sign', {'encode': aes_hex(json.dumps(
@@ -653,9 +676,9 @@ class Sign:
             return {'ok': False, 'msg': str(r.get('resoultMsg') or r.get('resoultCode') or '未知')}
         d = r.get('data') or {}
         return {'ok': True,
-                'left': int(d.get('remainCount') or 0),
-                'cost': int(d.get('amount') or 20),
-                'beans': int(d.get('beanAmount') or 0),
+                'left': _as_int(d.get('remainCount')),
+                'cost': _as_int(d.get('amount'), 20),
+                'beans': _as_int(d.get('beanAmount')),
                 'prizes': d.get('prizeList') or [],
                 'instructions': str(d.get('instructions') or '')}
 
@@ -696,6 +719,7 @@ class Mall:
         self.user_type = '1'
         self.activity_id = None
         self.cost = 20
+        self.month_cost = 20
 
     def login(self):
         self.s.get(MALL_HOST + MALL_PAGE, params={'ticket': self.uid},
@@ -736,7 +760,13 @@ class Mall:
         biz = j.get('biz') or {}
         if biz.get('userType'):
             self.user_type = str(biz['userType'])
-        return biz.get('amountTotal')
+        v = biz.get('amountTotal')
+        if v is None:
+            return None
+        try:
+            return int(v)
+        except Exception:
+            return None
 
     def check(self):
         j = self.api('/gateway/standQuery/detail/check') or {}
@@ -766,16 +796,24 @@ class Mall:
         j = self.api('/gateway/golden/api/lottery', 'POST', {'activityId': self.activity_id}) or {}
         biz = j.get('biz') or {}
         ri = biz.get('resultInfo') or {}
-        return {'prize': ri.get('title'), 'type': ri.get('type'),
+        return {'code': str(j.get('code') if j.get('code') is not None else ''),
+                'result': str(biz.get('resultCode') if biz.get('resultCode') is not None else ''),
+                'prize': ri.get('title'), 'type': ri.get('type'),
                 'is_phone': str(ri.get('type')) == '1' or '话费' in (str(ri.get('winPromotion') or '') + str(ri.get('title') or '')),
-                'beans_after': biz.get('amountTotal')}
+                'beans_after': biz.get('amountTotal'),
+                'msg': str(j.get('msg') or biz.get('resultMsg') or '')}
 
     # ---- 月度大转盘（奖品全是话费）----
     def month_wheel(self):
         j = self.api('/gateway/golden/api/queryMonthTurnTable') or {}
         if j.get('code') != 0:
             return None
-        return (j.get('biz') or {}).get('turntableList') or []
+        biz = j.get('biz') or {}
+        try:
+            self.month_cost = int(biz.get('xiaoHaoCount') or self.cost)
+        except Exception:
+            self.month_cost = self.cost
+        return biz.get('turntableList') or []
 
     def month_lottery(self):
         j = self.api('/gateway/golden/api/lottery', 'POST', {'type': '1', 'activityId': ''}) or {}
@@ -894,27 +932,92 @@ def task_sign(sc):
     if str(st.get('resoultCode')) != '0':
         log('[签到] 状态查询失败: %s' % str(st.get('resoultMsg') or st)[:100])
         return
-    if int(d.get('isSign') or 0) == 1:
+    if _as_int(d.get('isSign')) == 1:
         log('[签到] 今日已签到（连续 %s 天）' % d.get('signDay'))
     else:
         r = sc.do_sign() or {}
         rd = r.get('data') or {}
-        if str(r.get('resoultCode')) == '0' and int(rd.get('code') or 0) == 1:
+        if str(r.get('resoultCode')) == '0' and _as_int(rd.get('code')) == 1:
             log('[签到] 成功 +%s 金豆，累计 %s 天' % (rd.get('coin'), rd.get('totalDay')))
         else:
             log('[签到] 失败: %s' % str(r.get('resoultMsg') or r)[:100])
-    # 连签抽奖
+    # 连签抽奖：28 天同时能被 7 整除，取命中的最大档，避免重复抽
     try:
         c = sc.continue_days() or {}
-        days = int(c.get('continueSignDays') or 0)
-        for t in (7, 15, 28):
-            if days and days % t == 0:
-                r = sc.exchange_prize(t) or {}
-                if str(r.get('resoultCode')) == '0':
-                    biz = ((r.get('prizeDetail') or {}).get('biz') or {})
-                    log('[连签抽奖] %d 天档 → %s' % (t, biz.get('winTitle') or '已抽'))
-    except Exception:
-        pass
+        days = _as_int(c.get('continueSignDays'))
+        hit = [t for t in (7, 15, 28) if days and days % t == 0]
+        if hit:
+            t = max(hit)
+            r = sc.exchange_prize(t) or {}
+            if str(r.get('resoultCode')) == '0':
+                biz = ((r.get('prizeDetail') or {}).get('biz') or {})
+                log('[连签抽奖] %d 天档 → %s' % (t, biz.get('winTitle') or '已抽'))
+            else:
+                log('[连签抽奖] %d 天档未成功：%s'
+                    % (t, str(r.get('resoultMsg') or r)[:100]))
+    except Exception as e:
+        log('[连签抽奖] 异常：%s' % str(e)[:120])
+
+def task_warm_welfare(s, ticket):
+    """按暖心福利包 H5 的资格查询结果领取本月福利。"""
+    tag = '[暖心福利包] '
+    page = SIGN_HOST + WARM_WELFARE_PAGE
+    try:
+        auth = Session.js(s.get(SIGN_HOST + '/jt-sign/ssoHomLoginCommon',
+                                params={'ticket': ticket}, headers={'Referer': page},
+                                allow_redirects=False))
+        if not isinstance(auth, dict) or str(auth.get('resoultCode')) != '0' or not auth.get('accId'):
+            log(tag + '活动登录未成功，跳过')
+            return
+
+        rsa = Rsa()
+        headers = {'Referer': page, 'User-Agent': UA_H5}
+
+        def request(action, payload):
+            url = SIGN_HOST + '/jt-sign/welfare/' + action
+            body = {'para': rsa.encode(payload)}
+            if action == 'receive':
+                # 领取响应丢失时，不自动重发；下次签到先重新查资格。
+                s._wait()
+                response = s.s.post(url, json=body, headers=headers, timeout=30,
+                                    allow_redirects=False)
+            else:
+                response = s.post(url, json=body, headers=headers, allow_redirects=False)
+            result = Session.js(response)
+            return result if isinstance(result, dict) else {}
+
+        info = request('getInfo', {'configCode': 'nxflb'})
+        if str(info.get('resoultCode')) != '0' or not isinstance(info.get('data'), list):
+            log(tag + '活动状态查询失败，跳过')
+            return
+        if not info['data']:
+            log(tag + '活动未开放，跳过')
+            return
+
+        # H5 的 phone 字段传活动 SSO 返回的 accId，不传明文手机号。
+        account = {'phone': auth['accId']}
+        code = str(request('check', account).get('resoultCode'))
+        if code == '1':
+            previous = request('receiveInfo', account)
+            if str(previous.get('resoultCode')) == '0' and previous.get('data'):
+                log(tag + '已有领取记录，可在中国电信 App 的「我的福利包」查看')
+            else:
+                log(tag + '当前无需重复领取，未查到福利明细')
+            return
+        if code != '0':
+            log(tag + '资格未确认，跳过领取')
+            return
+
+        result = request('receive', account)
+        detail = result.get('data')
+        if (str(result.get('resoultCode')) == '0' and isinstance(detail, dict)
+                and (str(detail.get('resoultCode')) == '0' or str(detail.get('code')) == '0')):
+            log(tag + '领取成功，可在中国电信 App 的「我的福利包」查看')
+        else:
+            log(tag + '领取未获确认，下次先查询资格')
+    except Exception as e:
+        log(tag + '流程异常（%s）' % type(e).__name__)
+
 
 EARN_SKIP_TITLE = {
     '观看短视频': '需真实播放，接口不结算',
@@ -932,6 +1035,7 @@ def task_earn(sc):
 
     # 任务列表是动态的：领完一个可能解锁新任务，所以跑多轮，直到没有新任务
     for rnd in range(1, 4):
+        round_done = 0
         try:
             tasks = sc.tasks()
         except Exception as e:
@@ -944,23 +1048,24 @@ def task_earn(sc):
                 log('[赚金豆] 没有可做的任务（共 %d 个）' % len(tasks))
             break
         log('[赚金豆] 第 %d 轮：待处理 %d 个（共 %d 个），当前 %s 金豆'
-            % (rnd, len(todo), len(tasks), last))
+            % (rnd, len(todo), len(tasks), last if last is not None else '?'))
 
         for i, t in enumerate(todo, 1):
             tag = '%d/%d' % (i, len(todo))
             title = t['title'][:18]
             k = t['kind']
-            seen.add(t['taskId'])
 
             # 服务端校验真实行为（播放/访问/支付/原生页面），调接口返回成功也不结算
             why = next((v for x, v in EARN_SKIP_TITLE.items() if x in t['title']), None)
             if why:
+                seen.add(t['taskId'])
                 skipped += 1
                 log('[赚金豆] %s %s · %s，跳过' % (tag, title, why))
                 continue
 
             # 直播平台（xbk）任务：鉴权链路未完全打通，直接跳过
             if k in ('10', '13', '11', '12'):
+                seen.add(t['taskId'])
                 skipped += 1
                 log('[赚金豆] %s %s · 直播任务跳过' % (tag, title))
                 continue
@@ -976,28 +1081,46 @@ def task_earn(sc):
                     sc.complete(t['taskId'])
             except Exception as e:
                 failed += 1
+                # 不加入 seen，下一轮再试
                 log('[赚金豆] %s %s ✗ %s' % (tag, title, str(e)[:60]))
                 continue
 
+            seen.add(t['taskId'])
+            done += 1
+            round_done += 1
             time.sleep(1.2)
             now = sc.coin()
+            if now is None:
+                last = None
+                log('[赚金豆] %s %s · 已执行，但余额查询失败' % (tag, title))
+                continue
+            if last is None:
+                last = now
+                log('[赚金豆] %s %s ✓（当前 %s 金豆，收益未统计）' % (tag, title, now))
+                continue
             gain = now - last
             last = now
-            done += 1
             if gain > 0:
                 paid += 1
                 log('[赚金豆] %s %s ✓ +%d（%s）' % (tag, title, gain, now))
             else:
                 log('[赚金豆] %s %s · 未结算（%s）' % (tag, title, now))
 
-        if done == 0:
+        if round_done == 0:
             break
 
-    log('[赚金豆] 结束：%d 个到账 +%d 金豆（%s → %s）%s%s%s'
-        % (paid, last - before, before, last,
-           '，%d 个未结算' % (done - paid) if done - paid else '',
-           '，%d 个跳过' % skipped if skipped else '',
-           '，%d 个出错' % failed if failed else ''))
+    if before is None or last is None:
+        log('[赚金豆] 结束：%d 个到账，余额查询失败，无法统计收益%s%s%s'
+            % (done,
+               '，%d 个跳过' % skipped if skipped else '',
+               '，%d 个出错' % failed if failed else '',
+               '，%d 个未结算' % (done - paid) if done - paid else ''))
+    else:
+        log('[赚金豆] 结束：%d 个到账 +%d 金豆（%s → %s）%s%s%s'
+            % (paid, last - before, before, last,
+               '，%d 个未结算' % (done - paid) if done - paid else '',
+               '，%d 个跳过' % skipped if skipped else '',
+               '，%d 个出错' % failed if failed else ''))
 
 def fmt_pool(pool, subset=None):
     """奖品池概率：不同活动 odds 标尺不同（万分比/百万分比），按整池总和归一到百分比"""
@@ -1023,15 +1146,17 @@ def parse_rates(text):
     return rates
 
 def odds_map(pool, rates=None):
-    """{标题: 概率}：优先用接口 odds（按整池归一），否则用说明文本里的概率"""
+    """按奖池顺序返回概率列表：同名奖品不会互相覆盖；优先接口 odds（整池归一），否则用说明文本"""
     total = sum(float(p.get('odds') or 0) for p in pool or [])
-    out = {}
+    out = []
     for p in pool or []:
         t = str(p.get('title') or '')
         if p.get('odds') is not None and total:
-            out[t] = float(p['odds']) / total
+            out.append(float(p['odds']) / total)
         elif rates and t in rates:
-            out[t] = rates[t]
+            out.append(rates[t])
+        else:
+            out.append(None)
     return out
 
 def _pool_judge(pool, rates=None, cost=20):
@@ -1039,10 +1164,9 @@ def _pool_judge(pool, rates=None, cost=20):
     pool = pool or []
     om = odds_map(pool, rates)
     phones, beans = [], []
-    for p in pool:
+    for p, r in zip(pool, om):
         t = str(p.get('title') or '')
-        r = om.get(t)
-        if str(p.get('type')) == '1' or '话费' in t:
+        if str(p.get('type')) == '1' or '话费' in (str(p.get('winPromotion') or '') + t):
             phones.append(t)
             continue
         m = re.search(r'(\d+(?:\.\d+)?)\s*金豆', t)
@@ -1073,7 +1197,7 @@ def pool_decision(pool, rates=None, cost=20):
 def wheel_daily(mc):
     """日常大转盘：唯一有话费奖品的商城转盘"""
     pool = mc.wheel()
-    if pool is None:
+    if not pool:
         log('[转盘] 奖品池读取失败，按规则不抽')
         return 0
     phones = [p for p in pool
@@ -1090,7 +1214,7 @@ def wheel_daily(mc):
     if not ri:
         log('[转盘] 活动信息读取失败（未取到 activityId）')
         return 0
-    chance = int(ri.get('chanceCount') or 0)
+    chance = _as_int(ri.get('chanceCount'))
     log('[转盘] 剩余次数 %s / %s（每次消耗 %s 金豆）'
         % (chance, ri.get('userMaximum'), mc.cost))
     if chance <= 0:
@@ -1100,14 +1224,24 @@ def wheel_daily(mc):
     got = 0
     for i in range(min(CFG['wheel_times'], chance)):
         ri = mc.check()
+        if not ri:
+            log('[转盘] 状态查询失败，停止')
+            break
         beans = mc.beans()
-        if int(ri.get('chanceCount') or 0) <= 0:
+        if beans is None:
+            log('[转盘] 金豆余额查询失败，停止')
+            break
+        if _as_int(ri.get('chanceCount')) <= 0:
             log('[转盘] 次数用完')
             break
-        if (beans or 0) < mc.cost:
+        if beans < mc.cost:
             log('[转盘] 金豆不足（%s < %s）' % (beans, mc.cost))
             break
         d = mc.lottery()
+        if d.get('code') not in ('0', '') or d.get('result') not in ('0', ''):
+            log('[转盘] 第 %d 次失败：code=%s result=%s %s'
+                % (i + 1, d.get('code'), d.get('result'), d.get('msg') or ''))
+            break
         got += 1
         log('[转盘] 第 %d 次：%s%s（剩余 %s 金豆）'
             % (i + 1, d.get('prize'), ' ✅话费' if d.get('is_phone') else '', d.get('beans_after')))
@@ -1117,19 +1251,23 @@ def wheel_daily(mc):
 def wheel_month(mc):
     """月度大转盘「月月抽好礼」：奖品全是话费，活动开关在服务端（未开放返回 411）"""
     pool = mc.month_wheel()
-    if pool is None:
-        log('[月度转盘] 奖品池读取失败')
+    if not pool:
+        log('[月度转盘] 奖品池为空或读取失败')
         return 0
+    cost = getattr(mc, 'month_cost', mc.cost)
     log('[月度转盘] 奖品：%s' % fmt_pool(pool))
-    ok, why = pool_decision(pool, cost=mc.cost)
+    ok, why = pool_decision(pool, cost=cost)
     log('[月度转盘] 判定：%s → %s' % (why, '抽' if ok else '跳过'))
     if not ok:
         return 0
     got = 0
     for i in range(CFG['wheel_times']):
         beans = mc.beans()
-        if (beans or 0) < mc.cost:
-            log('[月度转盘] 金豆不足（%s < %s）' % (beans, mc.cost))
+        if beans is None:
+            log('[月度转盘] 金豆余额查询失败，停止')
+            break
+        if beans < cost:
+            log('[月度转盘] 金豆不足（%s < %s）' % (beans, cost))
             break
         d = mc.month_lottery()
         # 月度转盘没有公开次数，靠 resultCode 判断状态
@@ -1190,7 +1328,14 @@ def wheel_sign(sc):
             % (i + 1, r['prize'], ' ✅金豆' if r['type'] == '3' else ''))
         time.sleep(2)
         info = sc.sign_wheel_info()
-        beans = info.get('beans', 0) if info.get('ok') else 0
+        if info.get('ok'):
+            left = info.get('left', max(0, left - 1))
+            beans = info.get('beans', max(0, beans - cost))
+        else:
+            # 查询失败时按本次消耗估算，避免 beans=0 误判金豆不足
+            left = max(0, left - 1)
+            beans = max(0, beans - cost)
+            log('[签到转盘] 抽奖后状态查询失败：%s（按本次消耗估算）' % info.get('msg'))
     return got
 
 def wheel_welfare(wf):
@@ -1249,52 +1394,79 @@ def task_wheel(mc, sc=None):
     except Exception as e:
         log('[转盘] 商城转盘失败: %s' % str(e)[:120])
     if sc:
-        n += wheel_sign(sc)
-    n += wheel_welfare(Welfare(mc.s, mc.uid))
+        try:
+            n += wheel_sign(sc)
+        except Exception as e:
+            log('[签到转盘] 异常: %s' % str(e)[:120])
+    try:
+        n += wheel_welfare(Welfare(mc.s, mc.uid))
+    except Exception as e:
+        log('[福利转盘] 异常: %s' % str(e)[:120])
     if n:
         log('[转盘] 本轮共抽 %d 次' % n)
 
-def task_yunbao(sc):
-    info = sc.yb_info() or {}
-    ui = (info.get('userInfo') or {})
-    lm = ui.get('levelInfoMap') or {}
-    log('[云宝] 等级 V%s，成长值 %s/%s' % (lm.get('level'), lm.get('growthValue'), lm.get('fullGrowthCoinValue')))
-
-    if CFG['yunbao_feed'] != 0:
-        limit = CFG['yunbao_feed'] if CFG['yunbao_feed'] > 0 else 10
-        fed = 0
-        for i in range(limit):
-            r = sc.yb_food() or {}
-            if str(r.get('resoultCode')) == '0':
-                fed += 1
-            else:
-                log('[云宝] 停止：%s' % (r.get('resoultMsg') or 'code=%s' % r.get('resoultCode')))
-                break
-            time.sleep(1.5)
-        if fed:
-            log('[云宝] 喂养 %d 次成功' % fed)
-            info2 = sc.yb_info() or {}
-            lm2 = (info2.get('userInfo') or {}).get('levelInfoMap') or {}
-            log('[云宝] 当前等级 V%s，成长值 %s/%s'
-                % (lm2.get('level'), lm2.get('growthValue'), lm2.get('fullGrowthCoinValue')))
-
-    # 等级金豆权益（只有当前等级这一档）
+def claim_yunbao(sc, phase=''):
+    """领取当前等级金豆；喂养前后各调用一次，避免升级后低等级奖励永久错过"""
     coin_before = sc.coin()
     try:
         ok, skip, bad, past = sc.yb_claim_level()
     except Exception as e:
-        ok, skip, bad, past = [], [], ['接口异常：%s' % str(e)[:60]], []
+        log('[云宝] %s领取异常：%s' % (phase, str(e)[:80]))
+        return
     if ok:
-        log('[云宝] 领取等级金豆 %d 项：%s' % (len(ok), '、'.join(ok)))
-        log('[云宝] 金豆 %s → %s' % (coin_before, sc.coin()))
-    elif not skip and not bad:
-        log('[云宝] 当前等级无金豆权益')
+        log('[云宝] %s领取等级金豆 %d 项：%s' % (phase, len(ok), '、'.join(ok)))
+        coin_after = sc.coin()
+        if coin_before is not None and coin_after is not None:
+            log('[云宝] 金豆 %s → %s' % (coin_before, coin_after))
+        else:
+            log('[云宝] 金豆余额查询失败，跳过收益对比')
     if skip:
         log('[云宝] 已领过 %d 项：%s' % (len(skip), '、'.join(skip[:5])))
     if past:
         log('[云宝] 过级未领、不可再领：%s' % '、'.join(past[:4]))
     if bad:
         log('[云宝] 领取失败 %d 项：%s' % (len(bad), '、'.join(bad[:4])))
+    if not ok and not skip and not bad and not past:
+        log('[云宝] 当前等级无金豆权益')
+
+def task_yunbao(sc):
+    try:
+        info = sc.yb_info() or {}
+    except Exception as e:
+        log('[云宝] 状态查询失败：%s' % str(e)[:120])
+        info = {}
+    ui = (info.get('userInfo') or {})
+    lm = ui.get('levelInfoMap') or {}
+    log('[云宝] 等级 V%s，成长值 %s/%s' % (lm.get('level'), lm.get('growthValue'), lm.get('fullGrowthCoinValue')))
+
+    # 先领当前等级，再喂养；否则从 V1 升到 V2 后 V1 的 100 金豆会永久错过
+    claim_yunbao(sc, '喂养前')
+
+    fed = 0
+    if CFG['yunbao_feed'] != 0:
+        limit = CFG['yunbao_feed'] if CFG['yunbao_feed'] > 0 else 50
+        try:
+            for i in range(limit):
+                r = sc.yb_food() or {}
+                if str(r.get('resoultCode')) == '0':
+                    fed += 1
+                else:
+                    log('[云宝] 停止：%s' % (r.get('resoultMsg') or 'code=%s' % r.get('resoultCode')))
+                    break
+                time.sleep(1.5)
+        except Exception as e:
+            log('[云宝] 喂养异常：%s' % str(e)[:120])
+        if fed:
+            log('[云宝] 喂养 %d 次成功' % fed)
+            try:
+                info2 = sc.yb_info() or {}
+                lm2 = (info2.get('userInfo') or {}).get('levelInfoMap') or {}
+                log('[云宝] 当前等级 V%s，成长值 %s/%s'
+                    % (lm2.get('level'), lm2.get('growthValue'), lm2.get('fullGrowthCoinValue')))
+            except Exception as e:
+                log('[云宝] 喂养后状态查询失败：%s' % str(e)[:120])
+            # 升级后当前等级变了，再领一次
+            claim_yunbao(sc, '喂养后')
 
 # ============================================================
 # 主流程
@@ -1322,14 +1494,22 @@ def run_one(phone, pwd, idx, total):
             log('签到域失败: %s' % str(e)[:120])
             sc = None
 
+    jobs = []
     if 'sign' in CFG['tasks'] and sc:
-        task_sign(sc)
+        jobs.append(('签到', lambda: task_sign(sc)))
+    if 'warm_welfare' in CFG['tasks']:
+        jobs.append(('暖心福利包', lambda: task_warm_welfare(s, u['uid'])))
     if 'earn' in CFG['tasks'] and sc:
-        task_earn(sc)
+        jobs.append(('赚金豆', lambda: task_earn(sc)))
     if 'wheel' in CFG['tasks']:
-        task_wheel(Mall(s, u['uid']), sc)
+        jobs.append(('转盘', lambda: task_wheel(Mall(s, u['uid']), sc)))
     if 'yunbao' in CFG['tasks'] and sc:
-        task_yunbao(sc)
+        jobs.append(('云宝', lambda: task_yunbao(sc)))
+    for name, fn in jobs:
+        try:
+            fn()
+        except Exception as e:
+            log('[%s] 异常: %s' % (name, str(e)[:150]))
     return True
 
 def main():
