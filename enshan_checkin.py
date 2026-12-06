@@ -180,7 +180,7 @@ class EnShanSigner:
         self.point_after = None
         self.formhash = None
         self.uid = None
-        self.sign_in_page_url = f"{BASE_URL}/erling_qd-sign_in.html"
+        self.sign_in_page_url = f"{BASE_URL}/k_misign-sign.html"
         self.sign_url = f"{BASE_URL}/plugin.php?id=erling_qd:action&action=sign"
 
     def _sync_cookie_header(self):
@@ -417,6 +417,49 @@ class EnShanSigner:
             self.cookie = self._upsert_cookie(self.cookie, f"{name}={value}")
         self._sync_cookie_header()
 
+    # ---- 新版 WAF 挑战（阿里云 acw_sc__v2，页面为 var arg1='<HEX>' + 混淆JS）----
+    ACW_SHUFFLE = [
+        0xf, 0x23, 0x1d, 0x18, 0x21, 0x10, 0x1, 0x26, 0xa, 0x9,
+        0x13, 0x1f, 0x28, 0x1b, 0x16, 0x17, 0x19, 0xd, 0x6, 0xb,
+        0x27, 0x12, 0x14, 0x8, 0xe, 0x15, 0x20, 0x1a, 0x2, 0x1e,
+        0x7, 0x4, 0x11, 0x5, 0x3, 0x1c, 0x22, 0x25, 0xc, 0x24,
+    ]
+    ACW_KEY = "3000176000856006061501533003690027800375"
+
+    @staticmethod
+    def _extract_arg1(html):
+        m = re.search(r"arg1\s*=\s*[\'\"]([0-9A-Fa-f]{16,})[\'\"]", html)
+        return m.group(1) if m else None
+
+    @classmethod
+    def _calc_acw_sc_v2(cls, arg1):
+        box = [None] * len(cls.ACW_SHUFFLE)
+        for idx, ch in enumerate(arg1):
+            for z, pos in enumerate(cls.ACW_SHUFFLE):
+                if pos == idx + 1:
+                    box[z] = ch
+        s = "".join(x for x in box if x)
+        out = []
+        limit = min(len(s), len(cls.ACW_KEY))
+        for i in range(0, limit, 2):
+            out.append("%02x" % (int(s[i:i + 2], 16) ^ int(cls.ACW_KEY[i:i + 2], 16)))
+        return "".join(out)
+
+    @staticmethod
+    def _has_waf_challenge(html):
+        """用结构特征判断是否为 WAF 挑战页，避免误判正文里的普通 'oo' 字母。"""
+        if not html:
+            return False
+        if re.search(r"arg1\s*=\s*['\"][0-9A-Fa-f]{16,}['\"]", html):
+            return True
+        if re.search(r"\boo\s*=\s*\[", html):
+            return True
+        return False
+
+    @classmethod
+    def _is_acw_challenge(cls, html):
+        return "arg1=" in html and "acw_sc__v2" in html
+
     def _refresh_clearance_cookie(self):
         try:
             response = self.session.get(
@@ -430,12 +473,41 @@ class EnShanSigner:
 
         self._merge_response_cookies(response)
 
-        if "oo" not in response.text:
+        if not self._has_waf_challenge(response.text):
             formhash = self._extract_formhash(response.text)
             if formhash:
                 self.formhash = formhash
                 return True, "已刷新签到参数"
             return False, "签到页未提取到formhash"
+
+        # 新版：acw_sc__v2 挑战，直接由 arg1 计算 cookie 并重试
+        arg1 = self._extract_arg1(response.text)
+        if arg1:
+            try:
+                token = self._calc_acw_sc_v2(arg1)
+            except Exception as e:
+                return False, f"acw_sc__v2 计算失败: {e}"
+            if not token:
+                return False, "acw_sc__v2 计算结果为空"
+            self.cookie = self._upsert_cookie(self.cookie, f"acw_sc__v2={token}")
+            self._sync_cookie_header()
+            try:
+                follow = self.session.get(
+                    self.sign_in_page_url,
+                    headers=self._get_clearance_headers(),
+                    timeout=30,
+                    allow_redirects=True,
+                )
+            except Exception as e:
+                return False, f"acw_sc__v2 通过后重试签到页失败: {e}"
+            self._merge_response_cookies(follow)
+            if self._is_acw_challenge(follow.text):
+                return False, "acw_sc__v2 验证未通过（挑战仍在）"
+            formhash = self._extract_formhash(follow.text)
+            if formhash:
+                self.formhash = formhash
+                return True, "已刷新acw_sc__v2 Cookie和formhash"
+            return False, "acw_sc__v2 通过后未提取到formhash"
 
         oo = self._extract_oo(response.text)
         wi = self._extract_wi(response.text)
