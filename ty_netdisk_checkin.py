@@ -222,8 +222,13 @@ class TianYiYunPan:
             }
 
             os.makedirs(os.path.dirname(COOKIE_CACHE_FILE), exist_ok=True)
-            with open(COOKIE_CACHE_FILE, "w", encoding="utf-8") as f:
+            import tempfile
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                             dir=os.path.dirname(COOKIE_CACHE_FILE)) as f:
+                os.fchmod(f.fileno(), 0o600)
                 json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(f.name, COOKIE_CACHE_FILE)
+            os.chmod(COOKIE_CACHE_FILE, 0o600)
             print(f"💾 账号{self.index}: Cookie 已成功持久化缓存到 {COOKIE_CACHE_FILE}")
         except Exception as e:
             print(f"⚠️ 账号{self.index}: 缓存 Cookie 失败 - {e}")
@@ -234,7 +239,7 @@ class TianYiYunPan:
             import json
             import urllib.parse
 
-            print(f"👤 账号{self.index}: 开始登录 {self.username}")
+            print(f"👤 账号{self.index}: 开始登录")
             # 重置全新 Session，防止先前验证失败的过期 Cookie 污染登录与回调
             self.session = requests.Session()
 
@@ -285,16 +290,7 @@ class TianYiYunPan:
                 timeout=15
             )
 
-            if "j_rsaKey" not in r.text:
-                with open("/tmp/189_login_page_error.html", "w", encoding="utf-8") as f:
-                    f.write(r.text)
-                raise Exception("获取账号密码登录页失败，页面已保存到 /tmp/189_login_page_error.html")
-
-            key_match = re.search(r'id=["\']j_rsaKey["\'][^>]*value=["\']([^"\']+)["\']', r.text)
-            if not key_match:
-                raise Exception("提取 j_rsaKey 失败")
-
-            j_rsakey = key_match.group(1)
+            r.raise_for_status()
 
             query = urllib.parse.urlsplit(r.url).query
             conf_url = "https://open.e.189.cn/api/logbox/oauth2/wap/appConf.do?" + query
@@ -307,11 +303,25 @@ class TianYiYunPan:
 
             conf = rc.json()
             if str(conf.get("result")) != "0":
-                raise Exception(f"appConf 获取失败: {conf.get('msg', conf)}")
+                raise Exception(f"appConf 获取失败: {conf.get('result')}")
 
             data_conf = conf.get("data") or {}
 
             appKey = data_conf.get("appKey", "cloud")
+            # 新版 WAP 页面从官方配置接口读取公钥和当次登录前缀。
+            app_id = urllib.parse.parse_qs(query).get("appId", [appKey])[0]
+            enc = self.session.post(
+                "https://open.e.189.cn/api/logbox/config/encryptConf.do",
+                data={"appId": app_id}, headers={**headers, "Referer": r.url},
+                timeout=15, allow_redirects=False,
+            )
+            enc.raise_for_status()
+            config = enc.json()
+            settings = config.get("data") or {}
+            j_rsakey = settings.get("pubKey")
+            prefix = settings.get("pre")
+            if str(config.get("result")) != "0" or not j_rsakey or not prefix:
+                raise ValueError("登录加密配置不完整")
             accountType = data_conf.get("accountType", "02")
             paramId = data_conf.get("paramId", "")
             lt = data_conf.get("lt", "")
@@ -339,8 +349,8 @@ class TianYiYunPan:
                 "appKey": appKey,
                 "accountType": accountType,
                 "dynamicCheck": "false",
-                "userName": "{RSA}" + username_encrypted,
-                "epd": "{RSA}" + password_encrypted,
+                "userName": prefix + username_encrypted,
+                "epd": prefix + password_encrypted,
                 "version": "v2.0",
                 "returnUrl": returnUrl,
                 "isConfigurable": "true",
@@ -352,9 +362,9 @@ class TianYiYunPan:
                 "callbackMsg": "callbackMsg",
             }
 
-            r = self.session.get(
+            r = self.session.post(
                 login_url,
-                params=params,
+                data=params, allow_redirects=False,
                 headers={
                     **headers,
                     "Referer": r.url,
@@ -375,12 +385,12 @@ class TianYiYunPan:
                     self.session.get(redirect_url, headers=headers, timeout=15)
                 return True
 
-            msg = result.get("msg") or result.get("message") or result
+            msg = result.get("msg") or result.get("message") or "登录请求未通过"
             print(f"❌ 账号{self.index}: 登录失败 - {msg}")
             return False
 
         except Exception as e:
-            print(f"❌ 账号{self.index}: 登录异常 - {str(e)}")
+            print(f"❌ 账号{self.index}: 登录异常 - {type(e).__name__}")
             return False
 
     def sign_in(self):
@@ -405,7 +415,7 @@ class TianYiYunPan:
                 return False, f"响应解析失败 (HTTP {response.status_code})"
 
             # 判断是否失效/未登录
-            if response.status_code != 200 or "errorCode" in result:
+            if response.status_code != 200 or "errorCode" in result or "isSign" not in result:
                 err_msg = result.get('errorMsg') or result.get('errorCode') or "未登录或Cookie失效"
                 return False, f"未登录/失效: {err_msg}"
             
