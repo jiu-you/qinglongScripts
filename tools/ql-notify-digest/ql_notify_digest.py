@@ -22,11 +22,13 @@ HOUR = 3600000
 
 def settings():
     policy = json.loads((ROOT / 'settings.json').read_text())
-    mode = os.getenv('QL_NOTIFY_MODE', policy.get('mode', 'instant')).strip().lower()
+    mode = (os.getenv('NOTIFY_DIGEST_MODE') or os.getenv('QL_NOTIFY_MODE')
+            or policy.get('mode', 'instant')).strip().lower()
     if mode != 'digest' or not os.getenv('PUSH_PLUS_TOKEN'):
         return 0
     try:
-        hours = int(os.getenv('QL_NOTIFY_INTERVAL_HOURS', str(policy.get('interval_hours', 2))))
+        hours = int(os.getenv('NOTIFY_DIGEST_INTERVAL_HOURS') or os.getenv('QL_NOTIFY_INTERVAL_HOURS')
+                    or policy.get('interval_hours', 2))
     except ValueError:
         hours = 2
     return hours if 1 <= hours <= 24 else 2

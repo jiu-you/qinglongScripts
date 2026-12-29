@@ -18,6 +18,17 @@ assert q.settings() == 3
 os.environ['QL_NOTIFY_INTERVAL_HOURS'] = 'invalid'
 assert q.settings() == 2
 os.environ.pop('QL_NOTIFY_INTERVAL_HOURS')
+os.environ['QL_NOTIFY_MODE'] = 'digest'
+os.environ['QL_NOTIFY_INTERVAL_HOURS'] = '2'
+os.environ['NOTIFY_DIGEST_MODE'] = 'instant'
+assert q.settings() == 0
+os.environ['NOTIFY_DIGEST_MODE'] = 'digest'
+os.environ['NOTIFY_DIGEST_INTERVAL_HOURS'] = '4'
+assert q.settings() == 4
+os.environ.pop('NOTIFY_DIGEST_MODE')
+os.environ.pop('NOTIFY_DIGEST_INTERVAL_HOURS')
+os.environ.pop('QL_NOTIFY_INTERVAL_HOURS')
+assert q.settings() == 2
 
 (root/'db').mkdir(parents=True)
 (root/'state').mkdir()

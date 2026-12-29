@@ -260,4 +260,4 @@ pnpm add -g got@11 tough-cookie iconv-lite crypto-js >/dev/null 2>&1 || true
 
 ## 可选工具
 
-- [青龙 PushPlus 通知汇总](tools/ql-notify-digest/README.md)：按定时任务的计划时间分组，组内任务全部完成后发送；默认保持单任务即时推送。
+- [青龙 PushPlus 通知汇总](tools/ql-notify-digest/README.md)：在青龙「环境变量」页面选择即时推送或按计划时间分组汇总；默认保持单任务即时推送。
