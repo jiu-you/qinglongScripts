@@ -257,3 +257,7 @@ pnpm add -g got@11 tough-cookie iconv-lite crypto-js >/dev/null 2>&1 || true
 1. 本项目所有脚本仅供学习、交流与个人自动化测试使用，请勿用于非法用途或高频恶意请求。
 2. 请妥善保管好个人的 Cookie、密码、Token 以及 Session 字符串，切勿将敏感信息直接硬编码或提交至公开代码仓库。
 3. 部分站点有严格的反作弊或并发风控策略，建议开启脚本内置的 `RANDOM_SIGNIN` 或 `RANDOM_DELAY` 随机延时功能，规避整点封禁。
+
+## 可选工具
+
+- [青龙 PushPlus 通知汇总](tools/ql-notify-digest/README.md)：按定时任务的计划时间分组，组内任务全部完成后发送；默认保持单任务即时推送。

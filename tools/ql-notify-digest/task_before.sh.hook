@@ -1,0 +1,8 @@
+
+# Qinglong notification digest (scheduled runs only).
+if [[ ${QL_TRIGGER_ID:-} == system-* ]]; then
+  (
+    if [[ -r ${file_env:-} ]]; then . "$file_env" >/dev/null 2>&1 || :; fi
+    /usr/local/bin/python3 -IB "${dir_config:-/ql/data/config}/ql-notify-digest/ql_notify_digest.py" start
+  ) || :
+fi

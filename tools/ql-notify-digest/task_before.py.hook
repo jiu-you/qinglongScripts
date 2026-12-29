@@ -1,0 +1,14 @@
+
+# Route the notification module through the local digest for scheduled runs.
+import os as _ql_os
+import sys as _ql_sys
+if _ql_os.getenv('QL_TRIGGER_ID', '').startswith('system-'):
+    _ql_path = _ql_os.path.join(_ql_os.getenv('dir_config', '/ql/data/config'), 'ql-notify-digest')
+    _ql_sys.path.insert(0, _ql_path)
+    try:
+        from ql_notify_digest import install as _ql_digest_install
+        _ql_digest_install()
+    except Exception as _ql_error:
+        print(f'[通知] 汇总未启用（{type(_ql_error).__name__}）', file=_ql_sys.stderr)
+    finally:
+        _ql_sys.path.remove(_ql_path)
